@@ -1,0 +1,1372 @@
+import os
+import zipfile
+import subprocess
+import sys
+
+project_root = "se901341-stage3-idea12"
+dirs = [
+    f"{project_root}/database",
+    f"{project_root}/src/data",
+    f"{project_root}/src/services",
+    f"{project_root}/src/presentation/templates",
+    f"{project_root}/src/presentation/static",
+    f"{project_root}/tests",
+]
+for d in dirs:
+    os.makedirs(d, exist_ok=True)
+
+# 1. database/schema.sql
+schema_sql = """-- ============================================================================
+-- Domestic Tour Organization & Booking System (Idea #12 - Section S1)
+-- Course: Software Engineering (901341) - Al al-Bayt University
+-- Stage 3: Database Schema (4 Normalized Tables aligned with Stage 2 ER Diagram)
+-- ============================================================================
+
+PRAGMA foreign_keys = ON;
+
+-- 1. Users Table
+CREATE TABLE IF NOT EXISTS Users (
+    id_user INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name VARCHAR(100) NOT NULL,
+    email VARCHAR(120) NOT NULL UNIQUE,
+    phone VARCHAR(20) NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    role VARCHAR(10) NOT NULL CHECK (role IN ('Admin', 'User'))
+);
+
+-- 2. Tours Table
+CREATE TABLE IF NOT EXISTS Tours (
+    id_tour INTEGER PRIMARY KEY AUTOINCREMENT,
+    title VARCHAR(120) NOT NULL,
+    destination VARCHAR(100) NOT NULL,
+    description TEXT NOT NULL,
+    tour_date DATE NOT NULL,
+    price_per_seat DECIMAL(10, 2) NOT NULL CHECK (price_per_seat >= 0),
+    total_capacity INTEGER NOT NULL CHECK (total_capacity > 0),
+    available_seats INTEGER NOT NULL CHECK (available_seats >= 0 AND available_seats <= total_capacity),
+    status VARCHAR(15) NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Full', 'Cancelled'))
+);
+
+-- 3. Bookings Table
+CREATE TABLE IF NOT EXISTS Bookings (
+    id_booking INTEGER PRIMARY KEY AUTOINCREMENT,
+    id_user INTEGER NOT NULL,
+    id_tour INTEGER NOT NULL,
+    booking_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    seats_count INTEGER NOT NULL CHECK (seats_count > 0),
+    total_price DECIMAL(10, 2) NOT NULL CHECK (total_price >= 0),
+    booking_status VARCHAR(15) NOT NULL DEFAULT 'Confirmed' CHECK (booking_status IN ('Confirmed', 'Modified', 'Cancelled')),
+    FOREIGN KEY (id_user) REFERENCES Users(id_user) ON DELETE RESTRICT,
+    FOREIGN KEY (id_tour) REFERENCES Tours(id_tour) ON DELETE RESTRICT
+);
+
+-- 4. Participants Table
+CREATE TABLE IF NOT EXISTS Participants (
+    id_participant INTEGER PRIMARY KEY AUTOINCREMENT,
+    id_booking INTEGER NOT NULL,
+    participant_name VARCHAR(100) NOT NULL,
+    national_id VARCHAR(30) NOT NULL,
+    age INTEGER NOT NULL CHECK (age > 0 AND age <= 120),
+    emergency_phone VARCHAR(20) NOT NULL,
+    FOREIGN KEY (id_booking) REFERENCES Bookings(id_booking) ON DELETE CASCADE
+);
+
+-- Performance Indexes (DES-2 / NFR-2)
+CREATE INDEX IF NOT EXISTS idx_tours_destination ON Tours(destination);
+CREATE INDEX IF NOT EXISTS idx_tours_date ON Tours(tour_date);
+CREATE INDEX IF NOT EXISTS idx_bookings_user ON Bookings(id_user);
+CREATE INDEX IF NOT EXISTS idx_bookings_tour ON Bookings(id_tour);
+CREATE INDEX IF NOT EXISTS idx_participants_booking ON Participants(id_booking);
+"""
+
+with open(f"{project_root}/database/schema.sql", "w", encoding="utf-8") as f:
+    f.write(schema_sql)
+
+# 2. src/__init__.py, src/data/__init__.py, src/services/__init__.py, src/presentation/__init__.py
+for init_path in [
+    f"{project_root}/src/__init__.py",
+    f"{project_root}/src/data/__init__.py",
+    f"{project_root}/src/services/__init__.py",
+    f"{project_root}/src/presentation/__init__.py",
+    f"{project_root}/tests/__init__.py",
+]:
+    with open(init_path, "w", encoding="utf-8") as f:
+        f.write("")
+
+# 3. Data Tier: src/data/database.py
+database_py = """\"\"\"
+Data Tier - Database Connection, Schema Initialization & ACID Transaction Helper.
+Aligned with Stage 2 (3-Tier Architecture & ER Diagram - 4 Tables).
+\"\"\"
+import os
+import sqlite3
+from contextlib import contextmanager
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DEFAULT_DB_PATH = os.path.join(BASE_DIR, "database", "tours_mvp.db")
+SCHEMA_PATH = os.path.join(BASE_DIR, "database", "schema.sql")
+
+
+class Database:
+    def __init__(self, db_path: str = DEFAULT_DB_PATH):
+        self.db_path = db_path
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+
+    def get_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    @contextmanager
+    def transaction(self):
+        \"\"\"Context manager ensuring ACID transactions with automatic commit/rollback (NFR-4).\"\"\"
+        conn = self.get_connection()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self):
+        \"\"\"Initialize the 4 normalized tables from database/schema.sql.\"\"\"
+        with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
+            schema_sql = f.read()
+        with self.transaction() as conn:
+            conn.executescript(schema_sql)
+"""
+
+with open(f"{project_root}/src/data/database.py", "w", encoding="utf-8") as f:
+    f.write(database_py)
+
+# 4. Business Logic Tier: src/services/auth_service.py
+auth_service_py = """\"\"\"
+Business Logic Tier - Authentication & Role Guard Service (FR-1, NFR-3).
+\"\"\"
+import hashlib
+import hmac
+import os
+import sqlite3
+from typing import Dict, Optional
+from src.data.database import Database
+
+
+class AuthError(Exception):
+    \"\"\"Raised when authentication or authorization fails.\"\"\"
+
+
+def hash_password(password: str, salt: Optional[str] = None) -> str:
+    if salt is None:
+        salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, hex_hash = stored_hash.split("$", 1)
+        candidate = hash_password(password, salt)
+        return hmac.compare_digest(candidate, stored_hash)
+    except ValueError:
+        return False
+
+
+class AuthService:
+    def __init__(self, db: Database):
+        self.db = db
+
+    def register_user(self, full_name: str, email: str, phone: str, password: str, role: str = "User") -> Dict:
+        if not full_name or not email or not phone or not password:
+            raise ValueError("جميع الحقول مطلوبة لإنشاء الحساب.")
+        if role not in ("Admin", "User"):
+            raise ValueError("الدور غير صالح؛ يجب أن يكون Admin أو User.")
+        if len(password) < 6:
+            raise ValueError("كلمة المرور يجب أن لا تقل عن 6 أحرف.")
+
+        pw_hash = hash_password(password)
+        try:
+            with self.db.transaction() as conn:
+                cur = conn.execute(
+                    \"\"\"
+                    INSERT INTO Users (full_name, email, phone, password_hash, role)
+                    VALUES (?, ?, ?, ?, ?)
+                    \"\"\",
+                    (full_name.strip(), email.strip().lower(), phone.strip(), pw_hash, role),
+                )
+                user_id = cur.lastrowid
+        except sqlite3.IntegrityError:
+            raise AuthError("البريد الإلكتروني مسجل مسبقاً في النظام.")
+
+        return {
+            "id_user": user_id,
+            "full_name": full_name.strip(),
+            "email": email.strip().lower(),
+            "phone": phone.strip(),
+            "role": role,
+        }
+
+    def authenticate(self, email: str, password: str) -> Dict:
+        if not email or not password:
+            raise AuthError("يرجى إدخال البريد الإلكتروني وكلمة المرور.")
+
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT id_user, full_name, email, phone, password_hash, role FROM Users WHERE email = ?",
+                (email.strip().lower(),),
+            ).fetchone()
+
+        if not row or not verify_password(password, row["password_hash"]):
+            raise AuthError("البريد الإلكتروني أو كلمة المرور غير صحيحة.")
+
+        return {
+            "id_user": row["id_user"],
+            "full_name": row["full_name"],
+            "email": row["email"],
+            "phone": row["phone"],
+            "role": row["role"],
+        }
+
+    def get_user_by_id(self, id_user: int) -> Optional[Dict]:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT id_user, full_name, email, phone, role FROM Users WHERE id_user = ?",
+                (id_user,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def require_admin(user: Optional[Dict]) -> None:
+        \"\"\"Role Guard enforcing NFR-3 & DES-3.\"\"\"
+        if not user or user.get("role") != "Admin":
+            raise PermissionError("غير مصرح لك بالوصول؛ هذه العملية مخصصة لمنظم الرحلات (Admin) فقط.")
+"""
+
+with open(f"{project_root}/src/services/auth_service.py", "w", encoding="utf-8") as f:
+    f.write(auth_service_py)
+
+# 5. Business Logic Tier: src/services/tour_service.py
+tour_service_py = """\"\"\"
+Business Logic Tier - Tour Catalog, Search & Admin Management Service (FR-2, FR-5, NFR-2, NFR-5).
+\"\"\"
+from typing import Dict, List, Optional
+from src.data.database import Database
+from src.services.auth_service import AuthService
+
+LOW_SEATS_THRESHOLD = 5
+
+
+class TourService:
+    def __init__(self, db: Database):
+        self.db = db
+
+    @staticmethod
+    def _enrich_tour(row) -> Dict:
+        tour = dict(row)
+        tour["low_seats_alert"] = (
+            tour["status"] == "Active" and 0 < tour["available_seats"] <= LOW_SEATS_THRESHOLD
+        )
+        return tour
+
+    def list_tours(
+        self,
+        destination: Optional[str] = None,
+        tour_date: Optional[str] = None,
+        max_price: Optional[float] = None,
+        include_cancelled: bool = False,
+    ) -> List[Dict]:
+        \"\"\"Browse & filter domestic tours (FR-2, NFR-2).\"\"\"
+        query = "SELECT * FROM Tours WHERE 1=1"
+        params = []
+
+        if not include_cancelled:
+            query += " AND status != 'Cancelled'"
+        if destination and destination.strip():
+            query += " AND (LOWER(destination) LIKE ? OR LOWER(title) LIKE ?)"
+            term = f"%{destination.strip().lower()}%"
+            params.extend([term, term])
+        if tour_date and tour_date.strip():
+            query += " AND tour_date = ?"
+            params.append(tour_date.strip())
+        if max_price is not None and str(max_price).strip() != "":
+            query += " AND price_per_seat <= ?"
+            params.append(float(max_price))
+
+        query += " ORDER BY tour_date ASC, id_tour ASC"
+
+        with self.db.transaction() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._enrich_tour(r) for r in rows]
+
+    def get_tour(self, id_tour: int) -> Optional[Dict]:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM Tours WHERE id_tour = ?", (id_tour,)).fetchone()
+        return self._enrich_tour(row) if row else None
+
+    def create_tour(
+        self,
+        admin_user: Dict,
+        title: str,
+        destination: str,
+        description: str,
+        tour_date: str,
+        price_per_seat: float,
+        total_capacity: int,
+    ) -> Dict:
+        \"\"\"Admin creates a new domestic tour (FR-5, NFR-3).\"\"\"
+        AuthService.require_admin(admin_user)
+        if not title or not destination or not description or not tour_date:
+            raise ValueError("جميع بيانات الرحلة الأساسية مطلوبة.")
+        if float(price_per_seat) < 0:
+            raise ValueError("سعر المقعد لا يمكن أن يكون سالباً.")
+        if int(total_capacity) <= 0:
+            raise ValueError("السعة الكلية للرحلة يجب أن تكون أكبر من صفر.")
+
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                \"\"\"
+                INSERT INTO Tours (title, destination, description, tour_date, price_per_seat, total_capacity, available_seats, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'Active')
+                \"\"\",
+                (
+                    title.strip(),
+                    destination.strip(),
+                    description.strip(),
+                    tour_date.strip(),
+                    float(price_per_seat),
+                    int(total_capacity),
+                    int(total_capacity),
+                ),
+            )
+            tour_id = cur.lastrowid
+        return self.get_tour(tour_id)
+
+    def update_tour(
+        self,
+        admin_user: Dict,
+        id_tour: int,
+        title: Optional[str] = None,
+        destination: Optional[str] = None,
+        description: Optional[str] = None,
+        tour_date: Optional[str] = None,
+        price_per_seat: Optional[float] = None,
+        total_capacity: Optional[int] = None,
+        status: Optional[str] = None,
+    ) -> Dict:
+        \"\"\"Admin updates tour details while maintaining seat integrity (FR-5, NFR-4).\"\"\"
+        AuthService.require_admin(admin_user)
+        tour = self.get_tour(id_tour)
+        if not tour:
+            raise ValueError("الرحلة المطلوبة غير موجودة.")
+
+        new_title = title.strip() if title else tour["title"]
+        new_dest = destination.strip() if destination else tour["destination"]
+        new_desc = description.strip() if description else tour["description"]
+        new_date = tour_date.strip() if tour_date else tour["tour_date"]
+        new_price = float(price_per_seat) if price_per_seat is not None else tour["price_per_seat"]
+        if new_price < 0:
+            raise ValueError("سعر المقعد لا يمكن أن يكون سالباً.")
+
+        booked_seats = tour["total_capacity"] - tour["available_seats"]
+        new_capacity = int(total_capacity) if total_capacity is not None else tour["total_capacity"]
+        if new_capacity < booked_seats:
+            raise ValueError("لا يمكن تقليل السعة الكلية لأقل من عدد المقاعد المحجوزة حالياً.")
+        new_available = new_capacity - booked_seats
+
+        new_status = status if status in ("Active", "Full", "Cancelled") else tour["status"]
+        if new_status != "Cancelled":
+            new_status = "Full" if new_available == 0 else "Active"
+
+        with self.db.transaction() as conn:
+            conn.execute(
+                \"\"\"
+                UPDATE Tours
+                SET title = ?, destination = ?, description = ?, tour_date = ?,
+                    price_per_seat = ?, total_capacity = ?, available_seats = ?, status = ?
+                WHERE id_tour = ?
+                \"\"\",
+                (new_title, new_dest, new_desc, new_date, new_price, new_capacity, new_available, new_status, id_tour),
+            )
+        return self.get_tour(id_tour)
+
+    def delete_or_cancel_tour(self, admin_user: Dict, id_tour: int) -> str:
+        \"\"\"Admin deletes a tour if it has no bookings, otherwise marks it Cancelled (FR-5, NFR-4).\"\"\"
+        AuthService.require_admin(admin_user)
+        with self.db.transaction() as conn:
+            tour = conn.execute("SELECT id_tour FROM Tours WHERE id_tour = ?", (id_tour,)).fetchone()
+            if not tour:
+                raise ValueError("الرحلة غير موجودة.")
+            booking_count = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM Bookings WHERE id_tour = ?", (id_tour,)
+            ).fetchone()["cnt"]
+            if booking_count == 0:
+                conn.execute("DELETE FROM Tours WHERE id_tour = ?", (id_tour,))
+                return "Deleted"
+            conn.execute("UPDATE Tours SET status = 'Cancelled' WHERE id_tour = ?", (id_tour,))
+            return "Cancelled"
+
+    def get_low_seat_alerts(self, admin_user: Dict) -> List[Dict]:
+        \"\"\"Return active tours with <= 5 available seats (NFR-5, DES-5).\"\"\"
+        AuthService.require_admin(admin_user)
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                \"\"\"
+                SELECT * FROM Tours
+                WHERE status = 'Active' AND available_seats <= ?
+                ORDER BY available_seats ASC, tour_date ASC
+                \"\"\",
+                (LOW_SEATS_THRESHOLD,),
+            ).fetchall()
+        return [self._enrich_tour(r) for r in rows]
+
+    def get_admin_summary_report(self, admin_user: Dict) -> Dict:
+        \"\"\"Generate booking, occupancy, and revenue summary report (FR-5).\"\"\"
+        AuthService.require_admin(admin_user)
+        with self.db.transaction() as conn:
+            tour_stats = conn.execute(
+                \"\"\"
+                SELECT
+                    COUNT(*) AS total_tours,
+                    COALESCE(SUM(total_capacity), 0) AS total_capacity,
+                    COALESCE(SUM(total_capacity - available_seats), 0) AS total_booked_seats
+                FROM Tours
+                WHERE status != 'Cancelled'
+                \"\"\"
+            ).fetchone()
+            booking_stats = conn.execute(
+                \"\"\"
+                SELECT
+                    COUNT(*) AS active_bookings,
+                    COALESCE(SUM(total_price), 0) AS total_revenue
+                FROM Bookings
+                WHERE booking_status != 'Cancelled'
+                \"\"\"
+            ).fetchone()
+
+        total_cap = tour_stats["total_capacity"]
+        booked = tour_stats["total_booked_seats"]
+        occupancy_pct = round((booked / total_cap) * 100, 1) if total_cap > 0 else 0.0
+
+        return {
+            "total_tours": tour_stats["total_tours"],
+            "total_capacity": total_cap,
+            "total_booked_seats": booked,
+            "occupancy_rate": occupancy_pct,
+            "active_bookings": booking_stats["active_bookings"],
+            "total_revenue": round(float(booking_stats["total_revenue"]), 2),
+            "low_seat_tours": self.get_low_seat_alerts(admin_user),
+        }
+"""
+
+with open(f"{project_root}/src/services/tour_service.py", "w", encoding="utf-8") as f:
+    f.write(tour_service_py)
+
+# 6. Business Logic Tier: src/services/booking_service.py
+booking_service_py = """\"\"\"
+Business Logic Tier - Booking, Seat Deduction/Restoration & Participant Engine (FR-3, FR-4, FR-5, NFR-4).
+\"\"\"
+from typing import Dict, List
+from src.data.database import Database
+from src.services.auth_service import AuthService
+
+
+class BookingError(Exception):
+    \"\"\"Raised when a booking business rule is violated (e.g., overbooking).\"\"\"
+
+
+class BookingService:
+    def __init__(self, db: Database):
+        self.db = db
+
+    @staticmethod
+    def _validate_participants(participants: List[Dict], seats_count: int) -> None:
+        if seats_count <= 0:
+            raise BookingError("عدد المقاعد المطلوبة يجب أن يكون 1 على الأقل.")
+        if not participants or len(participants) != seats_count:
+            raise BookingError("يجب إدخال بيانات جميع المشاركين بما يطابق عدد المقاعد المحجوزة.")
+        for idx, p in enumerate(participants, start=1):
+            if not p.get("participant_name") or not p.get("national_id") or not p.get("emergency_phone"):
+                raise BookingError(f"يرجى استكمال كافة بيانات المشارك رقم {idx}.")
+            age = int(p.get("age", 0))
+            if age <= 0 or age > 120:
+                raise BookingError(f"عمر المشارك رقم {idx} غير صالح.")
+
+    def create_booking(self, user: Dict, id_tour: int, seats_count: int, participants: List[Dict]) -> Dict:
+        \"\"\"Atomically create booking, insert participants, and deduct available seats (FR-3, NFR-4).\"\"\"
+        if not user:
+            raise PermissionError("يجب تسجيل الدخول أولاً لإتمام الحجز.")
+        seats_count = int(seats_count)
+        self._validate_participants(participants, seats_count)
+
+        with self.db.transaction() as conn:
+            tour = conn.execute("SELECT * FROM Tours WHERE id_tour = ?", (id_tour,)).fetchone()
+            if not tour:
+                raise BookingError("الرحلة المختارة غير موجودة.")
+            if tour["status"] == "Cancelled":
+                raise BookingError("لا يمكن الحجز في رحلة ملغاة.")
+            if tour["available_seats"] < seats_count:
+                raise BookingError(
+                    f"عدد المقاعد المطلوبة ({seats_count}) يتجاوز المقاعد المتاحة حالياً ({tour['available_seats']})."
+                )
+
+            total_price = round(float(tour["price_per_seat"]) * seats_count, 2)
+            new_available = tour["available_seats"] - seats_count
+            new_tour_status = "Full" if new_available == 0 else "Active"
+
+            cur = conn.execute(
+                \"\"\"
+                INSERT INTO Bookings (id_user, id_tour, seats_count, total_price, booking_status)
+                VALUES (?, ?, ?, ?, 'Confirmed')
+                \"\"\",
+                (user["id_user"], id_tour, seats_count, total_price),
+            )
+            id_booking = cur.lastrowid
+
+            for p in participants:
+                conn.execute(
+                    \"\"\"
+                    INSERT INTO Participants (id_booking, participant_name, national_id, age, emergency_phone)
+                    VALUES (?, ?, ?, ?, ?)
+                    \"\"\",
+                    (
+                        id_booking,
+                        p["participant_name"].strip(),
+                        str(p["national_id"]).strip(),
+                        int(p["age"]),
+                        str(p["emergency_phone"]).strip(),
+                    ),
+                )
+
+            conn.execute(
+                "UPDATE Tours SET available_seats = ?, status = ? WHERE id_tour = ?",
+                (new_available, new_tour_status, id_tour),
+            )
+
+        return self.get_booking_details(id_booking)
+
+    def modify_booking(self, user: Dict, id_booking: int, new_seats_count: int, new_participants: List[Dict]) -> Dict:
+        \"\"\"Atomically update seats & participants, adjusting Tours.available_seats (FR-4, NFR-4).\"\"\"
+        if not user:
+            raise PermissionError("يجب تسجيل الدخول أولاً.")
+        new_seats_count = int(new_seats_count)
+        self._validate_participants(new_participants, new_seats_count)
+
+        with self.db.transaction() as conn:
+            booking = conn.execute("SELECT * FROM Bookings WHERE id_booking = ?", (id_booking,)).fetchone()
+            if not booking:
+                raise BookingError("سجل الحجز غير موجود.")
+            if user["role"] != "Admin" and booking["id_user"] != user["id_user"]:
+                raise PermissionError("لا يمكنك تعديل حجز لا يعود لحسابك.")
+            if booking["booking_status"] == "Cancelled":
+                raise BookingError("لا يمكن تعديل حجز تم إلغاؤه مسبقاً.")
+
+            tour = conn.execute("SELECT * FROM Tours WHERE id_tour = ?", (booking["id_tour"],)).fetchone()
+            seat_delta = new_seats_count - booking["seats_count"]  # positive = need more seats
+            if seat_delta > tour["available_seats"]:
+                raise BookingError(
+                    f"لا توجد مقاعد إضافية كافية للتعديل؛ المتاح حالياً {tour['available_seats']} مقعد."
+                )
+
+            new_available = tour["available_seats"] - seat_delta
+            new_tour_status = "Full" if new_available == 0 else ("Active" if tour["status"] != "Cancelled" else "Cancelled")
+            new_total_price = round(float(tour["price_per_seat"]) * new_seats_count, 2)
+
+            conn.execute(
+                \"\"\"
+                UPDATE Bookings
+                SET seats_count = ?, total_price = ?, booking_status = 'Modified'
+                WHERE id_booking = ?
+                \"\"\",
+                (new_seats_count, new_total_price, id_booking),
+            )
+
+            conn.execute("DELETE FROM Participants WHERE id_booking = ?", (id_booking,))
+            for p in new_participants:
+                conn.execute(
+                    \"\"\"
+                    INSERT INTO Participants (id_booking, participant_name, national_id, age, emergency_phone)
+                    VALUES (?, ?, ?, ?, ?)
+                    \"\"\",
+                    (
+                        id_booking,
+                        p["participant_name"].strip(),
+                        str(p["national_id"]).strip(),
+                        int(p["age"]),
+                        str(p["emergency_phone"]).strip(),
+                    ),
+                )
+
+            conn.execute(
+                "UPDATE Tours SET available_seats = ?, status = ? WHERE id_tour = ?",
+                (new_available, new_tour_status, tour["id_tour"]),
+            )
+
+        return self.get_booking_details(id_booking)
+
+    def cancel_booking(self, user: Dict, id_booking: int) -> Dict:
+        \"\"\"Atomically cancel booking and restore seats to Tours.available_seats (FR-4, NFR-4).\"\"\"
+        if not user:
+            raise PermissionError("يجب تسجيل الدخول أولاً.")
+
+        with self.db.transaction() as conn:
+            booking = conn.execute("SELECT * FROM Bookings WHERE id_booking = ?", (id_booking,)).fetchone()
+            if not booking:
+                raise BookingError("سجل الحجز غير موجود.")
+            if user["role"] != "Admin" and booking["id_user"] != user["id_user"]:
+                raise PermissionError("لا يمكنك إلغاء حجز لا يعود لحسابك.")
+            if booking["booking_status"] == "Cancelled":
+                raise BookingError("هذا الحجز ملغى مسبقاً.")
+
+            tour = conn.execute("SELECT * FROM Tours WHERE id_tour = ?", (booking["id_tour"],)).fetchone()
+            restored_seats = min(tour["total_capacity"], tour["available_seats"] + booking["seats_count"])
+            new_tour_status = "Active" if tour["status"] == "Full" and restored_seats > 0 else tour["status"]
+
+            conn.execute(
+                "UPDATE Bookings SET booking_status = 'Cancelled' WHERE id_booking = ?",
+                (id_booking,),
+            )
+            conn.execute(
+                "UPDATE Tours SET available_seats = ?, status = ? WHERE id_tour = ?",
+                (restored_seats, new_tour_status, tour["id_tour"]),
+            )
+
+        return self.get_booking_details(id_booking)
+
+    def get_booking_details(self, id_booking: int) -> Dict:
+        with self.db.transaction() as conn:
+            booking = conn.execute(
+                \"\"\"
+                SELECT b.*, t.title AS tour_title, t.destination, t.tour_date, t.price_per_seat, u.full_name AS user_name
+                FROM Bookings b
+                JOIN Tours t ON b.id_tour = t.id_tour
+                JOIN Users u ON b.id_user = u.id_user
+                WHERE b.id_booking = ?
+                \"\"\",
+                (id_booking,),
+            ).fetchone()
+            if not booking:
+                raise BookingError("سجل الحجز غير موجود.")
+            participants = conn.execute(
+                "SELECT * FROM Participants WHERE id_booking = ? ORDER BY id_participant ASC",
+                (id_booking,),
+            ).fetchall()
+        data = dict(booking)
+        data["participants"] = [dict(p) for p in participants]
+        return data
+
+    def list_user_bookings(self, user: Dict) -> List[Dict]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                \"\"\"
+                SELECT b.*, t.title AS tour_title, t.destination, t.tour_date, t.price_per_seat
+                FROM Bookings b
+                JOIN Tours t ON b.id_tour = t.id_tour
+                WHERE b.id_user = ?
+                ORDER BY b.booking_date DESC, b.id_booking DESC
+                \"\"\",
+                (user["id_user"],),
+            ).fetchall()
+            results = []
+            for r in rows:
+                item = dict(r)
+                parts = conn.execute(
+                    "SELECT * FROM Participants WHERE id_booking = ? ORDER BY id_participant ASC",
+                    (item["id_booking"],),
+                ).fetchall()
+                item["participants"] = [dict(p) for p in parts]
+                results.append(item)
+        return results
+
+    def get_tour_participant_manifest(self, admin_user: Dict, id_tour: int) -> List[Dict]:
+        \"\"\"Admin retrieves active participant manifest for a specific tour (FR-5, NFR-3).\"\"\"
+        AuthService.require_admin(admin_user)
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                \"\"\"
+                SELECT p.id_participant, p.participant_name, p.national_id, p.age, p.emergency_phone,
+                       b.id_booking, b.booking_status, u.full_name AS booked_by, u.phone AS booker_phone
+                FROM Participants p
+                JOIN Bookings b ON p.id_booking = b.id_booking
+                JOIN Users u ON b.id_user = u.id_user
+                WHERE b.id_tour = ? AND b.booking_status != 'Cancelled'
+                ORDER BY b.id_booking ASC, p.id_participant ASC
+                \"\"\",
+                (id_tour,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+"""
+
+with open(f"{project_root}/src/services/booking_service.py", "w", encoding="utf-8") as f:
+    f.write(booking_service_py)
+
+# 7. Seed helper: src/data/seed.py
+seed_py = """\"\"\"
+Seed initial demo data for Domestic Tour Organization & Booking System (Idea #12).
+\"\"\"
+from src.data.database import Database
+from src.services.auth_service import AuthService
+from src.services.tour_service import TourService
+
+
+def seed_database(db: Database) -> None:
+    db.init_schema()
+    auth = AuthService(db)
+    tours = TourService(db)
+
+    with db.transaction() as conn:
+        existing_users = conn.execute("SELECT COUNT(*) AS cnt FROM Users").fetchone()["cnt"]
+        if existing_users > 0:
+            return
+
+    admin = auth.register_user("منظم الرحلات (المدير)", "admin@tours.jo", "0790000001", "Admin@123", role="Admin")
+    auth.register_user("أحمد السائح", "tourist@tours.jo", "0780000002", "User@123", role="User")
+
+    sample_tours = [
+        ("رحلة البتراء الوردية", "البتراء", "انطلاق صباحي، جولة السيق والخزنة والدير مع دليل سياحي ووجبة غداء.", "2026-12-28", 25.00, 20),
+        ("مغامرة وادي رم والنجوم", "وادي رم", "جولة سيارات الدفع الرباعي، مشاهدة الغروب، وعشاء زرب بدوي تقليدي.", "2026-12-30", 45.00, 15),
+        ("جولة قلعة عجلون والغابات", "عجلون", "زيارة قلعة عجلون التاريخية، التلفريك، ومسار مشي في محمية غابات عجلون.", "2027-01-02", 18.00, 25),
+        ("رحلة البحر الميت والاستجمام", "البحر الميت", "يوم استجمام كامل شامل دخول الشاطئ والغداء والمواصلات.", "2027-01-05", 30.00, 10),
+    ]
+    created_tours = [tours.create_tour(admin, *t) for t in sample_tours]
+
+    # Reduce seats on Wadi Rum (to 4) and Dead Sea (to 5) to showcase NFR-5 Low-Seats Alert
+    with db.transaction() as conn:
+        conn.execute("UPDATE Tours SET available_seats = 4 WHERE id_tour = ?", (created_tours[1]["id_tour"],))
+        conn.execute("UPDATE Tours SET available_seats = 5 WHERE id_tour = ?", (created_tours[3]["id_tour"],))
+"""
+
+with open(f"{project_root}/src/data/seed.py", "w", encoding="utf-8") as f:
+    f.write(seed_py)
+
+# 8. Presentation Tier: src/presentation/app.py
+app_py = """\"\"\"
+Presentation Tier - Flask Web Application (UI-1 to UI-5).
+Aligned with Stage 2 Wireframes & Role Separation (NFR-1, NFR-3).
+\"\"\"
+import os
+import sys
+from flask import Flask, flash, redirect, render_template, request, session, url_for
+
+# Ensure project root is on sys.path when executed directly
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from src.data.database import Database
+from src.data.seed import seed_database
+from src.services.auth_service import AuthError, AuthService
+from src.services.booking_service import BookingError, BookingService
+from src.services.tour_service import TourService
+
+
+def create_app(db_path: str = None) -> Flask:
+    app = Flask(
+        __name__,
+        template_folder=os.path.join(os.path.dirname(__file__), "templates"),
+        static_folder=os.path.join(os.path.dirname(__file__), "static"),
+    )
+    app.secret_key = os.environ.get("SECRET_KEY", "se901341-idea12-mvp-secret-key")
+
+    db = Database(db_path) if db_path else Database()
+    seed_database(db)
+
+    auth_service = AuthService(db)
+    tour_service = TourService(db)
+    booking_service = BookingService(db)
+
+    def current_user():
+        return session.get("user")
+
+    @app.context_processor
+    def inject_user():
+        return {"current_user": current_user()}
+
+    @app.route("/")
+    def home():
+        user = current_user()
+        if not user:
+            return redirect(url_for("login"))
+        return redirect(url_for("admin_dashboard") if user["role"] == "Admin" else url_for("tours_catalog"))
+
+    # UI-1: Sign In & Register View (FR-1, NFR-3)
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if request.method == "POST":
+            try:
+                user = auth_service.authenticate(request.form.get("email", ""), request.form.get("password", ""))
+                session["user"] = user
+                flash(f"أهلاً بك، {user['full_name']}!", "success")
+                return redirect(url_for("admin_dashboard") if user["role"] == "Admin" else url_for("tours_catalog"))
+            except AuthError as exc:
+                flash(str(exc), "error")
+        return render_template("login.html")
+
+    @app.route("/register", methods=["GET", "POST"])
+    def register():
+        if request.method == "POST":
+            try:
+                user = auth_service.register_user(
+                    request.form.get("full_name", ""),
+                    request.form.get("email", ""),
+                    request.form.get("phone", ""),
+                    request.form.get("password", ""),
+                    role="User",
+                )
+                session["user"] = user
+                flash("تم إنشاء الحساب وتسجيل الدخول بنجاح!", "success")
+                return redirect(url_for("tours_catalog"))
+            except (AuthError, ValueError) as exc:
+                flash(str(exc), "error")
+        return render_template("register.html")
+
+    @app.route("/logout")
+    def logout():
+        session.pop("user", None)
+        flash("تم تسجيل الخروج بنجاح.", "success")
+        return redirect(url_for("login"))
+
+    # UI-2: Tours Catalog (FR-2, NFR-2, NFR-5)
+    @app.route("/tours")
+    def tours_catalog():
+        destination = request.args.get("destination", "")
+        tour_date = request.args.get("tour_date", "")
+        max_price = request.args.get("max_price", "")
+        tours = tour_service.list_tours(destination=destination, tour_date=tour_date, max_price=max_price or None)
+        return render_template("tours.html", tours=tours, destination=destination, tour_date=tour_date, max_price=max_price)
+
+    # UI-3: Book Tour & Participants (FR-3, NFR-4)
+    @app.route("/tours/<int:id_tour>/book", methods=["GET", "POST"])
+    def book_tour(id_tour: int):
+        user = current_user()
+        if not user:
+            flash("يرجى تسجيل الدخول لإتمام الحجز.", "error")
+            return redirect(url_for("login"))
+        tour = tour_service.get_tour(id_tour)
+        if not tour:
+            flash("الرحلة غير موجودة.", "error")
+            return redirect(url_for("tours_catalog"))
+
+        if request.method == "POST":
+            try:
+                seats_count = int(request.form.get("seats_count", 1))
+                names = request.form.getlist("participant_name[]")
+                nids = request.form.getlist("national_id[]")
+                ages = request.form.getlist("age[]")
+                phones = request.form.getlist("emergency_phone[]")
+                participants = [
+                    {
+                        "participant_name": names[i],
+                        "national_id": nids[i],
+                        "age": int(ages[i]),
+                        "emergency_phone": phones[i],
+                    }
+                    for i in range(len(names))
+                ]
+                booking = booking_service.create_booking(user, id_tour, seats_count, participants)
+                flash(f"تم تأكيد حجزك رقم #{booking['id_booking']} بنجاح وخصم {seats_count} مقعد تلقائياً!", "success")
+                return redirect(url_for("my_bookings"))
+            except (BookingError, ValueError, IndexError) as exc:
+                flash(str(exc), "error")
+        return render_template("book_tour.html", tour=tour)
+
+    # UI-4: My Bookings - Modify / Cancel (FR-4, NFR-4)
+    @app.route("/my-bookings")
+    def my_bookings():
+        user = current_user()
+        if not user:
+            return redirect(url_for("login"))
+        bookings = booking_service.list_user_bookings(user)
+        return render_template("my_bookings.html", bookings=bookings)
+
+    @app.route("/bookings/<int:id_booking>/cancel", methods=["POST"])
+    def cancel_booking(id_booking: int):
+        user = current_user()
+        if not user:
+            return redirect(url_for("login"))
+        try:
+            booking_service.cancel_booking(user, id_booking)
+            flash(f"تم إلغاء الحجز #{id_booking} وإعادة المقاعد إلى رصيد الرحلة تلقائياً.", "success")
+        except (BookingError, PermissionError) as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("my_bookings"))
+
+    # UI-5: Admin Dashboard & Reports (FR-5, NFR-3, NFR-5)
+    @app.route("/admin")
+    def admin_dashboard():
+        user = current_user()
+        try:
+            AuthService.require_admin(user)
+        except PermissionError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("tours_catalog") if user else url_for("login"))
+        report = tour_service.get_admin_summary_report(user)
+        tours = tour_service.list_tours(include_cancelled=True)
+        return render_template("admin_dashboard.html", report=report, tours=tours)
+
+    @app.route("/admin/tours/create", methods=["POST"])
+    def admin_create_tour():
+        user = current_user()
+        try:
+            tour_service.create_tour(
+                user,
+                request.form.get("title", ""),
+                request.form.get("destination", ""),
+                request.form.get("description", ""),
+                request.form.get("tour_date", ""),
+                float(request.form.get("price_per_seat", 0)),
+                int(request.form.get("total_capacity", 1)),
+            )
+            flash("تمت إضافة الرحلة الجديدة بنجاح!", "success")
+        except (PermissionError, ValueError) as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.route("/admin/tours/<int:id_tour>/delete", methods=["POST"])
+    def admin_delete_tour(id_tour: int):
+        user = current_user()
+        try:
+            outcome = tour_service.delete_or_cancel_tour(user, id_tour)
+            msg = "تم حذف الرحلة بنجاح." if outcome == "Deleted" else "تم إلغاء الرحلة لوجود حجوزات مرتبطة بها."
+            flash(msg, "success")
+        except (PermissionError, ValueError) as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.route("/admin/tours/<int:id_tour>/manifest")
+    def admin_manifest(id_tour: int):
+        user = current_user()
+        try:
+            AuthService.require_admin(user)
+            tour = tour_service.get_tour(id_tour)
+            manifest = booking_service.get_tour_participant_manifest(user, id_tour)
+            return render_template("participants_manifest.html", tour=tour, manifest=manifest)
+        except PermissionError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("tours_catalog") if user else url_for("login"))
+
+    return app
+
+
+if __name__ == "__main__":
+    app = create_app()
+    app.run(debug=True, port=5000)
+"""
+
+with open(f"{project_root}/src/presentation/app.py", "w", encoding="utf-8") as f:
+    f.write(app_py)
+
+# 9. CSS & Templates (UI-1 to UI-5)
+style_css = """
+body { font-family: 'Segoe UI', Tahoma, Arial, sans-serif; direction: rtl; background: #f4f6f9; color: #1f2937; margin: 0; }
+header { background: #0f3d5e; color: #fff; padding: 14px 28px; display: flex; justify-content: space-between; align-items: center; }
+header a { color: #fff; text-decoration: none; margin-right: 16px; font-weight: 600; }
+.container { max-width: 1080px; margin: 24px auto; padding: 0 16px; }
+.card { background: #fff; border-radius: 10px; padding: 20px; margin-bottom: 18px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
+.alert-success { background: #dcfce7; color: #166534; padding: 12px 16px; border-radius: 8px; margin-bottom: 14px; border-right: 4px solid #16a34a; }
+.alert-error { background: #fee2e2; color: #991b1b; padding: 12px 16px; border-radius: 8px; margin-bottom: 14px; border-right: 4px solid #dc2626; }
+.badge-low { background: #ffedd5; color: #c2410c; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+.badge-ok { background: #e0f2fe; color: #0369a1; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+.btn { background: #0f3d5e; color: #fff; border: none; padding: 9px 16px; border-radius: 6px; cursor: pointer; text-decoration: none; display: inline-block; }
+.btn-danger { background: #dc2626; }
+input, textarea, select { width: 100%; padding: 9px; margin: 6px 0 12px; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box; }
+table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+th, td { border-bottom: 1px solid #e2e8f0; padding: 10px; text-align: right; }
+th { background: #f1f5f9; }
+"""
+with open(f"{project_root}/src/presentation/static/style.css", "w", encoding="utf-8") as f:
+    f.write(style_css)
+
+templates = {
+    "base.html": """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <title>نظام تنظيم وحجز الرحلات السياحية الداخلية</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header>
+    <div><strong>نظام تنظيم وحجز الرحلات الداخلية - فكرة 12</strong></div>
+    <nav>
+      {% if current_user %}
+        <a href="{{ url_for('tours_catalog') }}">الرحلات المتاحة</a>
+        <a href="{{ url_for('my_bookings') }}">حجوزاتي</a>
+        {% if current_user.role == 'Admin' %}
+          <a href="{{ url_for('admin_dashboard') }}">لوحة الإدارة والتقارير</a>
+        {% endif %}
+        <a href="{{ url_for('logout') }}">تسجيل الخروج ({{ current_user.full_name }})</a>
+      {% else %}
+        <a href="{{ url_for('login') }}">تسجيل الدخول</a>
+        <a href="{{ url_for('register') }}">حساب جديد</a>
+      {% endif %}
+    </nav>
+  </header>
+  <div class="container">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for cat, msg in messages %}
+        <div class="alert-{{ cat }}">{{ msg }}</div>
+      {% endfor %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </div>
+</body>
+</html>""",
+    "login.html": """{% extends 'base.html' %}{% block content %}
+<div class="card" style="max-width:440px;margin:40px auto;">
+  <h2>تسجيل الدخول (UI-1)</h2>
+  <form method="POST">
+    <label>البريد الإلكتروني</label><input type="email" name="email" required>
+    <label>كلمة المرور</label><input type="password" name="password" required>
+    <button class="btn" type="submit">دخول</button>
+  </form>
+  <p style="font-size:13px;color:#64748b;">حساب مدير تجريبي: admin@tours.jo / Admin@123<br>حساب مسافر تجريبي: tourist@tours.jo / User@123</p>
+</div>{% endblock %}""",
+    "register.html": """{% extends 'base.html' %}{% block content %}
+<div class="card" style="max-width:460px;margin:30px auto;">
+  <h2>إنشاء حساب مسافر جديد (UI-1)</h2>
+  <form method="POST">
+    <label>الاسم الكامل</label><input type="text" name="full_name" required>
+    <label>البريد الإلكتروني</label><input type="email" name="email" required>
+    <label>رقم الهاتف</label><input type="text" name="phone" required>
+    <label>كلمة المرور</label><input type="password" name="password" required>
+    <button class="btn" type="submit">إنشاء الحساب</button>
+  </form>
+</div>{% endblock %}""",
+    "tours.html": """{% extends 'base.html' %}{% block content %}
+<div class="card">
+  <h2>استعراض والبحث عن الرحلات السياحية (UI-2)</h2>
+  <form method="GET" style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:10px;align-items:end;">
+    <div><label>الوجهة أو الاسم</label><input type="text" name="destination" value="{{ destination }}"></div>
+    <div><label>التاريخ</label><input type="date" name="tour_date" value="{{ tour_date }}"></div>
+    <div><label>الحد الأقصى للسعر (دينار)</label><input type="number" step="0.5" name="max_price" value="{{ max_price }}"></div>
+    <div><button class="btn" type="submit">بحث</button></div>
+  </form>
+</div>
+{% for t in tours %}
+<div class="card">
+  <h3>{{ t.title }} — <small>{{ t.destination }}</small></h3>
+  <p>{{ t.description }}</p>
+  <p><strong>التاريخ:</strong> {{ t.tour_date }} | <strong>السعر:</strong> {{ t.price_per_seat }} دينار |
+     <strong>المقاعد المتاحة:</strong> {{ t.available_seats }} / {{ t.total_capacity }}
+     {% if t.low_seats_alert %}<span class="badge-low">تنبيه: مقاعد محدودة (≤5)</span>{% endif %}
+     {% if t.status == 'Full' %}<span class="badge-low">مكتملة</span>{% endif %}
+  </p>
+  {% if t.status == 'Active' and t.available_seats > 0 %}
+    <a class="btn" href="{{ url_for('book_tour', id_tour=t.id_tour) }}">احجز الآن</a>
+  {% endif %}
+</div>
+{% else %}<div class="card">لا توجد رحلات مطابقة لخيارات البحث.</div>{% endfor %}
+{% endblock %}""",
+    "book_tour.html": """{% extends 'base.html' %}{% block content %}
+<div class="card">
+  <h2>حجز مقاعد في رحلة: {{ tour.title }} (UI-3)</h2>
+  <p>السعر للمقعد: {{ tour.price_per_seat }} دينار | المقاعد المتاحة: {{ tour.available_seats }}</p>
+  <form method="POST">
+    <label>عدد المقاعد</label>
+    <input type="number" id="seats_count" name="seats_count" min="1" max="{{ tour.available_seats }}" value="1" required>
+    <div id="participants_box">
+      <h4>بيانات المشارك 1</h4>
+      <input name="participant_name[]" placeholder="اسم المشارك" required>
+      <input name="national_id[]" placeholder="الرقم الوطني" required>
+      <input type="number" name="age[]" placeholder="العمر" min="1" required>
+      <input name="emergency_phone[]" placeholder="هاتف الطوارئ" required>
+    </div>
+    <button class="btn" type="submit">تأكيد الحجز</button>
+  </form>
+</div>{% endblock %}""",
+    "my_bookings.html": """{% extends 'base.html' %}{% block content %}
+<div class="card"><h2>حجوزاتي (UI-4)</h2>
+<table>
+  <thead><tr><th>رقم الحجز</th><th>الرحلة</th><th>التاريخ</th><th>المقاعد</th><th>الإجمالي</th><th>الحالة</th><th>إجراء</th></tr></thead>
+  <tbody>
+  {% for b in bookings %}
+    <tr>
+      <td>#{{ b.id_booking }}</td><td>{{ b.tour_title }}</td><td>{{ b.tour_date }}</td>
+      <td>{{ b.seats_count }}</td><td>{{ b.total_price }} دينار</td><td>{{ b.booking_status }}</td>
+      <td>{% if b.booking_status != 'Cancelled' %}
+        <form method="POST" action="{{ url_for('cancel_booking', id_booking=b.id_booking) }}">
+          <button class="btn btn-danger" type="submit">إلغاء الحجز</button>
+        </form>{% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table></div>{% endblock %}""",
+    "admin_dashboard.html": """{% extends 'base.html' %}{% block content %}
+<div class="card">
+  <h2>لوحة الإدارة والتقارير (UI-5)</h2>
+  <p><strong>إجمالي الرحلات:</strong> {{ report.total_tours }} |
+     <strong>الحجوزات الفعالة:</strong> {{ report.active_bookings }} |
+     <strong>نسبة الإشغال:</strong> {{ report.occupancy_rate }}% |
+     <strong>إجمالي الإيرادات:</strong> {{ report.total_revenue }} دينار</p>
+  {% if report.low_seat_tours %}
+    <div class="alert-error">تنبيه المقاعد المحدودة (≤5 مقاعد): {% for lt in report.low_seat_tours %}{{ lt.title }} ({{ lt.available_seats }} مقاعد)   {% endfor %}</div>
+  {% endif %}
+</div>
+<div class="card">
+  <h3>إضافة رحلة جديدة</h3>
+  <form method="POST" action="{{ url_for('admin_create_tour') }}">
+    <input name="title" placeholder="اسم الرحلة" required>
+    <input name="destination" placeholder="الوجهة" required>
+    <textarea name="description" placeholder="برنامج الرحلة" required></textarea>
+    <input type="date" name="tour_date" required>
+    <input type="number" step="0.5" name="price_per_seat" placeholder="السعر للمقعد" required>
+    <input type="number" name="total_capacity" placeholder="السعة الكلية" required>
+    <button class="btn" type="submit">حفظ الرحلة</button>
+  </form>
+</div>
+<div class="card">
+  <h3>إدارة الرحلات وكشوفات المشاركين</h3>
+  <table>
+    <thead><tr><th>الرحلة</th><th>الوجهة</th><th>التاريخ</th><th>المتاح/السعة</th><th>الحالة</th><th>إجراءات</th></tr></thead>
+    <tbody>
+    {% for t in tours %}
+      <tr>
+        <td>{{ t.title }}</td><td>{{ t.destination }}</td><td>{{ t.tour_date }}</td>
+        <td>{{ t.available_seats }}/{{ t.total_capacity }}</td><td>{{ t.status }}</td>
+        <td>
+          <a class="btn" href="{{ url_for('admin_manifest', id_tour=t.id_tour) }}">قائمة المشاركين</a>
+          <form method="POST" action="{{ url_for('admin_delete_tour', id_tour=t.id_tour) }}" style="display:inline;">
+            <button class="btn btn-danger" type="submit">حذف/إلغاء</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>{% endblock %}""",
+    "participants_manifest.html": """{% extends 'base.html' %}{% block content %}
+<div class="card">
+  <h2>قائمة المشاركين لرحلة: {{ tour.title }}</h2>
+  <table>
+    <thead><tr><th>#</th><th>اسم المشارك</th><th>الرقم الوطني</th><th>العمر</th><th>هاتف الطوارئ</th><th>رقم الحجز</th></tr></thead>
+    <tbody>
+    {% for p in manifest %}
+      <tr><td>{{ loop.index }}</td><td>{{ p.participant_name }}</td><td>{{ p.national_id }}</td><td>{{ p.age }}</td><td>{{ p.emergency_phone }}</td><td>#{{ p.id_booking }}</td></tr>
+    {% else %}<tr><td colspan="6">لا يوجد مشاركون مسجلون حالياً.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>{% endblock %}""",
+}
+
+for fname, content in templates.items():
+    with open(f"{project_root}/src/presentation/templates/{fname}", "w", encoding="utf-8") as f:
+        f.write(content)
+
+# 10. Comprehensive Unit Tests: tests/test_mvp.py (TC-01 to TC-15)
+tests_py = """\"\"\"
+Unit & Integration Test Suite for Domestic Tour Organization & Booking System (Idea #12 - Stage 3).
+Covers FR-1 to FR-5 and NFR-1 to NFR-5 (15 Test Cases: TC-01 to TC-15).
+\"\"\"
+import os
+import tempfile
+import time
+import unittest
+
+from src.data.database import Database
+from src.services.auth_service import AuthError, AuthService
+from src.services.booking_service import BookingError, BookingService
+from src.services.tour_service import TourService
+
+
+class TestDomesticTourMVP(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp_dir.name, "test_tours.db")
+        self.db = Database(self.db_path)
+        self.db.init_schema()
+        self.auth = AuthService(self.db)
+        self.tours = TourService(self.db)
+        self.bookings = BookingService(self.db)
+
+        self.admin = self.auth.register_user("منظم الرحلات", "admin@test.jo", "0791111111", "Admin@123", role="Admin")
+        self.tourist = self.auth.register_user("سائح تجريبي", "user@test.jo", "0782222222", "User@123", role="User")
+        self.petra_tour = self.tours.create_tour(
+            self.admin, "رحلة البتراء", "البتراء", "برنامج كامل للبتراء", "2026-12-28", 25.0, 10
+        )
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    # TC-01: FR-1 Valid login & role verification
+    def test_tc01_valid_login_roles(self):
+        admin_res = self.auth.authenticate("admin@test.jo", "Admin@123")
+        user_res = self.auth.authenticate("user@test.jo", "User@123")
+        self.assertEqual(admin_res["role"], "Admin")
+        self.assertEqual(user_res["role"], "User")
+
+    # TC-02: FR-1 & NFR-1 Invalid credentials rejected with clear error
+    def test_tc02_invalid_login_rejected(self):
+        with self.assertRaises(AuthError):
+            self.auth.authenticate("user@test.jo", "WrongPass")
+
+    # TC-03: FR-1 & NFR-4 Duplicate email registration rejected
+    def test_tc03_duplicate_email_rejected(self):
+        with self.assertRaises(AuthError):
+            self.auth.register_user("مستخدم مكرر", "user@test.jo", "0770000000", "Pass@123")
+
+    # TC-04: NFR-3 Role-Based Access Control (Tourist blocked from Admin CRUD)
+    def test_tc04_rbac_blocks_tourist_from_admin_actions(self):
+        with self.assertRaises(PermissionError):
+            self.tours.create_tour(self.tourist, "رحلة غير مصرح بها", "العقبة", "وصف", "2027-01-10", 50.0, 20)
+
+    # TC-05: FR-2 Browse & search tours by destination and date
+    def test_tc05_browse_and_search_tours(self):
+        self.tours.create_tour(self.admin, "رحلة عجلون", "عجلون", "غابات عجلون", "2027-01-05", 18.0, 20)
+        res_dest = self.tours.list_tours(destination="البتراء")
+        self.assertEqual(len(res_dest), 1)
+        self.assertEqual(res_dest[0]["destination"], "البتراء")
+        res_date = self.tours.list_tours(tour_date="2027-01-05")
+        self.assertEqual(len(res_date), 1)
+        self.assertEqual(res_date[0]["destination"], "عجلون")
+
+    # TC-06: NFR-2 Search & booking response time < 3 seconds
+    def test_tc06_performance_under_3_seconds(self):
+        start = time.perf_counter()
+        self.tours.list_tours(destination="البتراء")
+        participants = [{"participant_name": "أحمد", "national_id": "9991", "age": 24, "emergency_phone": "0790000000"}]
+        self.bookings.create_booking(self.tourist, self.petra_tour["id_tour"], 1, participants)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 3.0)
+
+    # TC-07: FR-3 Book tour seat, save participants & auto-deduct available_seats
+    def test_tc07_create_booking_deducts_seats(self):
+        participants = [
+            {"participant_name": "خالد", "national_id": "1001", "age": 25, "emergency_phone": "0791000001"},
+            {"participant_name": "سارة", "national_id": "1002", "age": 23, "emergency_phone": "0791000002"},
+        ]
+        booking = self.bookings.create_booking(self.tourist, self.petra_tour["id_tour"], 2, participants)
+        self.assertEqual(booking["seats_count"], 2)
+        self.assertEqual(booking["total_price"], 50.0)
+        self.assertEqual(len(booking["participants"]), 2)
+        updated_tour = self.tours.get_tour(self.petra_tour["id_tour"])
+        self.assertEqual(updated_tour["available_seats"], 8)
+
+    # TC-08: NFR-4 Prevent overbooking when requested seats > available_seats
+    def test_tc08_prevent_overbooking(self):
+        participants = [
+            {"participant_name": f"مشارك {i}", "national_id": f"200{i}", "age": 22, "emergency_phone": "0791234567"}
+            for i in range(11)
+        ]
+        with self.assertRaises(BookingError):
+            self.bookings.create_booking(self.tourist, self.petra_tour["id_tour"], 11, participants)
+        tour_after = self.tours.get_tour(self.petra_tour["id_tour"])
+        self.assertEqual(tour_after["available_seats"], 10)
+
+    # TC-09: DES-5 & NFR-4 Tour status automatically transitions to Full when seats reach 0
+    def test_tc09_tour_becomes_full_at_zero_seats(self):
+        small_tour = self.tours.create_tour(self.admin, "رحلة خاصة", "وادي رم", "VIP", "2027-01-12", 40.0, 2)
+        participants = [
+            {"participant_name": "رامي", "national_id": "3001", "age": 26, "emergency_phone": "0781111111"},
+            {"participant_name": "لين", "national_id": "3002", "age": 24, "emergency_phone": "0782222222"},
+        ]
+        self.bookings.create_booking(self.tourist, small_tour["id_tour"], 2, participants)
+        refreshed = self.tours.get_tour(small_tour["id_tour"])
+        self.assertEqual(refreshed["available_seats"], 0)
+        self.assertEqual(refreshed["status"], "Full")
+
+    # TC-10: NFR-5 & DES-5 Low-Seats Alert triggers when available_seats <= 5
+    def test_tc10_low_seats_alert_threshold(self):
+        low_tour = self.tours.create_tour(self.admin, "رحلة جرش", "جرش", "الآثار", "2027-01-15", 15.0, 5)
+        self.assertTrue(low_tour["low_seats_alert"])
+        alerts = self.tours.get_low_seat_alerts(self.admin)
+        self.assertTrue(any(t["id_tour"] == low_tour["id_tour"] for t in alerts))
+
+    # TC-11: FR-4 Modify booking seats & participants atomically
+    def test_tc11_modify_booking_updates_seats_atomically(self):
+        p1 = [{"participant_name": "عمر", "national_id": "4001", "age": 27, "emergency_phone": "0794000001"}]
+        booking = self.bookings.create_booking(self.tourist, self.petra_tour["id_tour"], 1, p1)
+        p2 = p1 + [{"participant_name": "ندى", "national_id": "4002", "age": 25, "emergency_phone": "0794000002"}]
+        modified = self.bookings.modify_booking(self.tourist, booking["id_booking"], 2, p2)
+        self.assertEqual(modified["booking_status"], "Modified")
+        self.assertEqual(modified["seats_count"], 2)
+        self.assertEqual(modified["total_price"], 50.0)
+        self.assertEqual(self.tours.get_tour(self.petra_tour["id_tour"])["available_seats"], 8)
+
+    # TC-12: FR-4 & NFR-4 Cancel booking restores seats and re-activates Full tour
+    def test_tc12_cancel_booking_restores_seats_and_reactivates_tour(self):
+        small_tour = self.tours.create_tour(self.admin, "رحلة العقبة", "العقبة", "بحر", "2027-01-20", 60.0, 1)
+        p1 = [{"participant_name": "زيد", "national_id": "5001", "age": 29, "emergency_phone": "0795000001"}]
+        booking = self.bookings.create_booking(self.tourist, small_tour["id_tour"], 1, p1)
+        self.assertEqual(self.tours.get_tour(small_tour["id_tour"])["status"], "Full")
+        cancelled = self.bookings.cancel_booking(self.tourist, booking["id_booking"])
+        self.assertEqual(cancelled["booking_status"], "Cancelled")
+        restored_tour = self.tours.get_tour(small_tour["id_tour"])
+        self.assertEqual(restored_tour["available_seats"], 1)
+        self.assertEqual(restored_tour["status"], "Active")
+
+    # TC-13: FR-5 Admin updates and deletes/cancels a tour
+    def test_tc13_admin_update_and_delete_tour(self):
+        updated = self.tours.update_tour(self.admin, self.petra_tour["id_tour"], price_per_seat=30.0)
+        self.assertEqual(updated["price_per_seat"], 30.0)
+        outcome = self.tours.delete_or_cancel_tour(self.admin, self.petra_tour["id_tour"])
+        self.assertEqual(outcome, "Deleted")
+        self.assertIsNone(self.tours.get_tour(self.petra_tour["id_tour"]))
+
+    # TC-14: FR-5 Admin retrieves participant manifest & revenue/occupancy report
+    def test_tc14_admin_manifest_and_summary_report(self):
+        p1 = [{"participant_name": "تالا", "national_id": "6001", "age": 21, "emergency_phone": "0796000001"}]
+        self.bookings.create_booking(self.tourist, self.petra_tour["id_tour"], 1, p1)
+        manifest = self.bookings.get_tour_participant_manifest(self.admin, self.petra_tour["id_tour"])
+        self.assertEqual(len(manifest), 1)
+        self.assertEqual(manifest[0]["participant_name"], "تالا")
+        report = self.tours.get_admin_summary_report(self.admin)
+        self.assertEqual(report["active_bookings"], 1)
+        self.assertEqual(report["total_revenue"], 25.0)
+        self.assertEqual(report["occupancy_rate"], 10.0)
+
+    # TC-15: NFR-4 Participant count mismatch rejected to maintain data integrity
+    def test_tc15_participant_mismatch_rejected(self):
+        p1 = [{"participant_name": "سامي", "national_id": "7001", "age": 30, "emergency_phone": "0797000001"}]
+        with self.assertRaises(BookingError):
+            self.bookings.create_booking(self.tourist, self.petra_tour["id_tour"], 2, p1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+"""
+
+with open(f"{project_root}/tests/test_mvp.py", "w", encoding="utf-8") as f:
+    f.write(tests_py)
+
+# 11. requirements.txt & README.md
+with open(f"{project_root}/requirements.txt", "w", encoding="utf-8") as f:
+    f.write("Flask>=3.0.0\n")
+
+readme_md = """# نظام تنظيم وحجز الرحلات السياحية الداخلية (Domestic Tour Organization & Booking System)
+**فكرة رقم 12 (Idea #12) — الشعبة S1 | مساق هندسة البرمجيات (901341)**  
+**جامعة آل البيت — كلية الأمير الحسين بن عبدالله الثاني لتكنولوجيا المعلومات — قسم علم الحاسوب**  
+**مدرس المساق:** أ.د. عمر علي عوده شطناوي | **الفصل الدراسي الأول 2026–2027**
+
+---
+
+## نظرة عامة على المرحلة الثالثة (Stage 3 — Implementation & Testing)
+يمثل هذا المستودع التنفيذ البرمجي للنسخة الأولية (**MVP**) من نظام تنظيم وحجز الرحلات السياحية الداخلية وفق معمارية الطبقات الثلاث (**3-Tier Architecture**) وقاعدة البيانات العلائقية المطبعة من **4 جداول** المعتمدة في المرحلتين الأولى والثانية:
+- **المتطلبات الوظيفية (FR-1 إلى FR-5):** تسجيل الدخول والصلاحيات، استعراض والبحث عن الرحلات، حجز المقاعد وبيانات المشاركين مع الخصم التلقائي، تعديل/إلغاء الحجز مع إعادة المقاعد، ولوحة الإدارة والتقارير وكشوفات المشاركين.
+- **المتطلبات غير الوظيفية (NFR-1 إلى NFR-5):** سهولة الاستخدام، زمن استجابة أقل من 3 ثوانٍ، التحكم بالصلاحيات (RBAC)، المعاملات الذرية (ACID) ومنع الحجز الزائد (Overbooking)، وتنبيه المقاعد المحدودة (≤ 5 مقاعد).
+
+---
+
+## هيكلية المستودع (Repository Structure)
+```text
+se901341-stage3-idea12/
+├── database/
+│   └── schema.sql                 # مخطط الجداول الأربعة (Users, Tours, Bookings, Participants) + الفهارس
+├── src/
+│   ├── data/
+│   │   ├── database.py            # طبقة البيانات (Data Tier) وإدارة معاملات ACID
+│   │   └── seed.py                # بيانات تجريبية لرحلات داخلية وحسابات Admin / User
+│   ├── services/
+│   │   ├── auth_service.py        # طبقة منطق الأعمال: المصادقة وحارس الصلاحيات (FR-1, NFR-3)
+│   │   ├── tour_service.py        # طبقة منطق الأعمال: البحث وإدارة الرحلات والتقارير والتنبيهات (FR-2, FR-5, NFR-5)
+│   │   └── booking_service.py     # طبقة منطق الأعمال: الحجز والتعديل والإلغاء وكشف المشاركين (FR-3, FR-4, NFR-4)
+│   └── presentation/
+│       ├── app.py                 # طبقة العرض (Flask Web App - UI-1 إلى UI-5)
+│       ├── static/style.css       # تنسيق الواجهات العربية (RTL)
+│       └── templates/             # قوالب الشاشات الخمس (UI-1 .. UI-5)
+├── tests/
+│   └── test_mvp.py                # 15 حالة اختبار وحدوية وتكاملية (TC-01 إلى TC-15)
+├── requirements.txt
+└── README.md
